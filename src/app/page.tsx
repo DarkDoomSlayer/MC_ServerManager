@@ -1,17 +1,40 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { Play, Square, Terminal as TerminalIcon, Plus, Settings, LogOut, Cpu, HardDrive, Key, ShieldAlert, X, Map } from "lucide-react";
+import { useEffect, useState, useSyncExternalStore } from "react";
+import { Play, Square, Terminal as TerminalIcon, Plus, Settings, LogOut, Cpu, HardDrive, Key, ShieldAlert, X, Map, Trash2 } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { io } from "socket.io-client";
 import RotatingBackground from "./components/RotatingBackground";
 
+interface ServerItem {
+  id: number;
+  name: string;
+  type: "java" | "bedrock" | string;
+  engine?: string;
+  version: string;
+  port: number;
+  mapPort?: number;
+  status: string;
+}
+
+interface MetricItem {
+  cpu: string;
+  memUsage: string;
+  memPerc: string;
+}
+
 export default function Home() {
   const router = useRouter();
-  const [servers, setServers] = useState<any[]>([]);
-  const [metricsMap, setMetricsMap] = useState<Record<string, { cpu: string; memUsage: string; memPerc: string }>>({});
+  const [servers, setServers] = useState<ServerItem[]>([]);
+  const [metricsMap, setMetricsMap] = useState<Record<string, MetricItem>>({});
   const [isDefaultPassword, setIsDefaultPassword] = useState(false);
+  const [actionError, setActionError] = useState("");
+  const mapHost = useSyncExternalStore(
+    () => () => {},
+    () => window.location.hostname || "localhost",
+    () => "localhost"
+  );
 
   // Modal State
   const [showPasswordModal, setShowPasswordModal] = useState(false);
@@ -30,7 +53,8 @@ export default function Home() {
         } else if (data.isDefault) {
           setIsDefaultPassword(true);
         }
-      });
+      })
+      .catch(() => {});
 
     fetch('/api/servers')
       .then(res => {
@@ -42,15 +66,16 @@ export default function Home() {
       })
       .then(data => {
         if (Array.isArray(data)) setServers(data);
-      });
+      })
+      .catch(() => {});
 
     const socket = io();
-    
-    socket.on('status', (data: { id: number, status: string }) => {
+
+    socket.on('status', (data: { id: number; status: string }) => {
       setServers(prev => prev.map(s => s.id === data.id ? { ...s, status: data.status } : s));
     });
 
-    socket.on('metrics', (data: Record<string, { cpu: string; memUsage: string; memPerc: string }>) => {
+    socket.on('metrics', (data: Record<string, MetricItem>) => {
       setMetricsMap(data);
     });
 
@@ -60,11 +85,40 @@ export default function Home() {
   }, [router]);
 
   const handleStart = async (id: number) => {
-    await fetch(`/api/servers/${id}/start`, { method: 'POST' });
+    setActionError("");
+    try {
+      const res = await fetch(`/api/servers/${id}/start`, { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to start server");
+    } catch (err: unknown) {
+      setActionError(err instanceof Error ? err.message : "Failed to start server");
+    }
   };
 
   const handleStop = async (id: number) => {
-    await fetch(`/api/servers/${id}/stop`, { method: 'POST' });
+    setActionError("");
+    try {
+      const res = await fetch(`/api/servers/${id}/stop`, { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to stop server");
+    } catch (err: unknown) {
+      setActionError(err instanceof Error ? err.message : "Failed to stop server");
+    }
+  };
+
+  const handleDeleteServer = async (server: ServerItem) => {
+    if (!confirm(`Remove "${server.name}" from the dashboard and stop/remove its Docker container? World files on disk will be kept.`)) {
+      return;
+    }
+    setActionError("");
+    try {
+      const res = await fetch(`/api/servers/${server.id}`, { method: 'DELETE' });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to delete server");
+      setServers(prev => prev.filter(s => s.id !== server.id));
+    } catch (err: unknown) {
+      setActionError(err instanceof Error ? err.message : "Failed to delete server");
+    }
   };
 
   const handleLogout = async () => {
@@ -105,18 +159,22 @@ export default function Home() {
         setConfirmPassword("");
         setPassSuccess("");
       }, 1500);
-    } catch (err: any) {
-      setPassError(err.message);
+    } catch (err: unknown) {
+      setPassError(err instanceof Error ? err.message : "Failed to update password");
     }
     setPassLoading(false);
   };
 
   const handleScanServers = async () => {
+    setActionError("");
     try {
       const res = await fetch('/api/servers/scan', { method: 'POST' });
       const data = await res.json();
-      if (data.servers) setServers(data.servers);
-    } catch (e) {}
+      if (!res.ok) throw new Error(data.error || "Failed to scan servers folder");
+      if (Array.isArray(data.servers)) setServers(data.servers);
+    } catch (err: unknown) {
+      setActionError(err instanceof Error ? err.message : "Failed to scan servers folder");
+    }
   };
 
   return (
@@ -139,6 +197,15 @@ export default function Home() {
               className="px-4 py-2 bg-amber-500 text-neutral-950 font-semibold rounded-xl text-xs hover:bg-amber-400 transition-colors shrink-0 shadow-lg font-pixel"
             >
               CHANGE PASSWORD NOW
+            </button>
+          </div>
+        )}
+
+        {actionError && (
+          <div className="mb-6 p-4 bg-red-500/15 border border-red-500/30 rounded-2xl flex items-center justify-between text-red-300 text-xs font-pixel backdrop-blur-md">
+            <span>{actionError}</span>
+            <button onClick={() => setActionError("")} className="text-red-300 hover:text-white">
+              <X className="w-4 h-4" />
             </button>
           </div>
         )}
@@ -175,8 +242,8 @@ export default function Home() {
 
         <main>
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-            {servers.map((server: any) => {
-              const metrics = metricsMap[server.id];
+            {servers.map((server) => {
+              const metrics = metricsMap[String(server.id)];
               return (
                 <div key={server.id} className="group relative bg-neutral-900/75 backdrop-blur-xl border border-neutral-800/80 rounded-3xl overflow-hidden hover:border-indigo-500/50 transition-all duration-300 shadow-2xl">
                   <div className="absolute inset-0 bg-gradient-to-br from-indigo-500/5 to-purple-500/5 opacity-0 group-hover:opacity-100 transition-opacity" />
@@ -189,6 +256,7 @@ export default function Home() {
                             {server.type}
                           </span>
                           <span className="text-xs font-mono">{server.version}</span>
+                          <span className="text-xs font-mono text-neutral-500">:{server.port}</span>
                         </div>
                       </div>
                       <div className="flex items-center gap-2">
@@ -213,35 +281,40 @@ export default function Home() {
                         </div>
                       </div>
                     )}
-                    
-                    <div className="flex items-center gap-3 mt-6 pt-6 border-t border-neutral-800/50 relative z-10">
-                      <button onClick={() => handleStart(server.id)} disabled={server.status !== 'offline'} className="p-2.5 rounded-xl bg-neutral-800/60 hover:bg-emerald-500/20 hover:text-emerald-400 transition-colors border border-neutral-700/50 disabled:opacity-50 disabled:cursor-not-allowed">
+
+                    <div className="flex items-center gap-2 mt-6 pt-6 border-t border-neutral-800/50 relative z-10">
+                      <button onClick={() => handleStart(server.id)} disabled={server.status !== 'offline'} className="p-2.5 rounded-xl bg-neutral-800/60 hover:bg-emerald-500/20 hover:text-emerald-400 transition-colors border border-neutral-700/50 disabled:opacity-50 disabled:cursor-not-allowed" title="Start Server">
                         <Play className="w-4 h-4" />
                       </button>
-                      <button onClick={() => handleStop(server.id)} disabled={server.status === 'offline'} className="p-2.5 rounded-xl bg-neutral-800/60 hover:bg-red-500/20 hover:text-red-400 transition-colors border border-neutral-700/50 disabled:opacity-50 disabled:cursor-not-allowed">
+                      <button onClick={() => handleStop(server.id)} disabled={server.status === 'offline'} className="p-2.5 rounded-xl bg-neutral-800/60 hover:bg-red-500/20 hover:text-red-400 transition-colors border border-neutral-700/50 disabled:opacity-50 disabled:cursor-not-allowed" title="Stop Server">
                         <Square className="w-4 h-4" />
                       </button>
-                      <a href={`http://localhost:${server.mapPort || 8123}`} target="_blank" rel="noreferrer" className="p-2.5 rounded-xl bg-neutral-800/60 hover:bg-indigo-500/20 hover:text-indigo-400 transition-colors border border-neutral-700/50" title="Live Map">
-                        <Map className="w-4 h-4" />
-                      </a>
+                      {server.type === 'java' && (
+                        <a href={`http://${mapHost}:${server.mapPort || 8123}`} target="_blank" rel="noreferrer" className="p-2.5 rounded-xl bg-neutral-800/60 hover:bg-indigo-500/20 hover:text-indigo-400 transition-colors border border-neutral-700/50" title="Live Map">
+                          <Map className="w-4 h-4" />
+                        </a>
+                      )}
                       <Link href={`/server/${server.id}`} className="p-2.5 rounded-xl bg-neutral-800/60 hover:bg-indigo-500/20 hover:text-indigo-400 transition-colors border border-neutral-700/50 ml-auto flex items-center gap-2">
                         <TerminalIcon className="w-4 h-4" />
                         <span className="text-xs font-pixel">Console</span>
                       </Link>
-                      <Link href={`/server/${server.id}/settings`} className="p-2.5 rounded-xl bg-neutral-800/60 hover:bg-neutral-700 transition-colors border border-neutral-700/50">
+                      <Link href={`/server/${server.id}/settings`} className="p-2.5 rounded-xl bg-neutral-800/60 hover:bg-neutral-700 transition-colors border border-neutral-700/50" title="Settings">
                         <Settings className="w-4 h-4" />
                       </Link>
+                      <button onClick={() => handleDeleteServer(server)} className="p-2.5 rounded-xl bg-neutral-800/60 hover:bg-red-500/20 hover:text-red-400 transition-colors border border-neutral-700/50" title="Remove Server">
+                        <Trash2 className="w-4 h-4" />
+                      </button>
                     </div>
                   </div>
                 </div>
               );
             })}
-            
+
             {servers.length === 0 && (
               <div className="col-span-full py-20 text-center border-2 border-dashed border-neutral-800 rounded-3xl bg-neutral-900/50 backdrop-blur-md">
                 <img src="/grass_block.png" className="w-12 h-12 object-contain mx-auto mb-4 opacity-50" alt="Grass block" />
                 <h3 className="text-xl font-bold font-pixel text-neutral-300 mb-2">NO SERVERS FOUND</h3>
-                <p className="text-neutral-500 text-xs font-pixel">Create a new server to get started.</p>
+                <p className="text-neutral-500 text-xs font-pixel">Create a new server or click SCAN FOLDER to import existing ones.</p>
               </div>
             )}
           </div>

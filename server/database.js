@@ -2,14 +2,12 @@ const Database = require('better-sqlite3');
 const path = require('path');
 const fs = require('fs');
 
-const dbPath = path.join(__dirname, '..', 'data', 'servers.db');
-
-// Ensure data directory exists
 const dataDir = path.join(__dirname, '..', 'data');
 if (!fs.existsSync(dataDir)) {
   fs.mkdirSync(dataDir, { recursive: true });
 }
 
+const dbPath = path.join(dataDir, 'servers.db');
 const db = new Database(dbPath);
 
 // Initialize schema
@@ -31,20 +29,39 @@ db.exec(`
 
 // Auto-migrate missing columns for existing databases
 try {
-  const columns = db.pragma('table_info(servers)').map(c => c.name);
+  const columns = db.pragma('table_info(servers)').map((c) => c.name);
   if (!columns.includes('engine')) db.exec('ALTER TABLE servers ADD COLUMN engine TEXT');
   if (!columns.includes('modpackUrl')) db.exec('ALTER TABLE servers ADD COLUMN modpackUrl TEXT');
   if (!columns.includes('mapPort')) db.exec('ALTER TABLE servers ADD COLUMN mapPort INTEGER DEFAULT 8123');
 } catch (e) {
-  console.error("Migration error:", e.message);
+  console.error('Migration error:', e.message);
+}
+
+function getNextAvailableMapPort(startPort = 8123) {
+  const rows = db.prepare('SELECT mapPort FROM servers WHERE mapPort IS NOT NULL').all();
+  const used = new Set(rows.map((r) => Number(r.mapPort)));
+  let candidate = Number(startPort) || 8123;
+  while (used.has(candidate)) {
+    candidate++;
+  }
+  return candidate;
 }
 
 module.exports = {
   getServers: () => db.prepare('SELECT * FROM servers').all(),
   getServer: (id) => db.prepare('SELECT * FROM servers WHERE id = ?').get(id),
+  getNextAvailableMapPort,
   addServer: (server) => {
-    const stmt = db.prepare('INSERT INTO servers (name, type, engine, modpackUrl, version, path, port, mapPort) VALUES (@name, @type, @engine, @modpackUrl, @version, @path, @port, @mapPort)');
-    return stmt.run({ mapPort: 8123, ...server }).lastInsertRowid;
+    const stmt = db.prepare(
+      'INSERT INTO servers (name, type, engine, modpackUrl, version, path, port, mapPort) VALUES (@name, @type, @engine, @modpackUrl, @version, @path, @port, @mapPort)'
+    );
+    const payload = {
+      engine: null,
+      modpackUrl: null,
+      mapPort: getNextAvailableMapPort(8123),
+      ...server
+    };
+    return stmt.run(payload).lastInsertRowid;
   },
   updateServerStatus: (id, status) => {
     const stmt = db.prepare('UPDATE servers SET status = ? WHERE id = ?');

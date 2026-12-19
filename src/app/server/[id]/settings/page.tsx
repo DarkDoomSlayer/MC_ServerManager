@@ -1,10 +1,18 @@
 "use client";
 
-import { useEffect, useState, use } from "react";
+import { useEffect, useState, useCallback, use, useSyncExternalStore } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { Folder, HardDrive, Sliders, Users, Globe, ArrowLeft, Upload, Trash2, Shield, UserMinus, Map, ExternalLink } from "lucide-react";
 import RotatingBackground from "../../../components/RotatingBackground";
+
+interface ServerDetail {
+  id: number;
+  name: string;
+  type: string;
+  port: number;
+  mapPort?: number;
+}
 
 interface FileItem {
   name: string;
@@ -18,12 +26,22 @@ interface BackupItem {
   createdAt: string;
 }
 
+interface PlayerEntry {
+  name?: string;
+}
+
 export default function ServerSettings({ params }: { params: Promise<{ id: string }> }) {
   const { id } = use(params);
   const router = useRouter();
 
   const [activeTab, setActiveTab] = useState<"files" | "backups" | "config" | "players" | "map" | "tunnel">("files");
-  const [server, setServer] = useState<any>(null);
+  const [server, setServer] = useState<ServerDetail | null>(null);
+  const mapHost = useSyncExternalStore(
+    () => () => {},
+    () => window.location.hostname || "localhost",
+    () => "localhost"
+  );
+  const [actionError, setActionError] = useState("");
 
   // Files state
   const [files, setFiles] = useState<FileItem[]>([]);
@@ -40,168 +58,249 @@ export default function ServerSettings({ params }: { params: Promise<{ id: strin
   const [configMessage, setConfigMessage] = useState("");
 
   // Players state
-  const [playerData, setPlayerData] = useState<{ online: number; max: number; players: any[] }>({ online: 0, max: 20, players: [] });
+  const [playerData, setPlayerData] = useState<{ online: number; max: number; players: Array<PlayerEntry | string> }>({
+    online: 0,
+    max: 20,
+    players: []
+  });
 
   // Tunnel state
-  const [tunnelInfo, setTunnelInfo] = useState<{ status: string; claimUrl: string | null; logs: string }>({ status: 'stopped', claimUrl: null, logs: '' });
+  const [tunnelInfo, setTunnelInfo] = useState<{ status: string; claimUrl: string | null; logs: string }>({
+    status: "stopped",
+    claimUrl: null,
+    logs: ""
+  });
   const [tunnelLoading, setTunnelLoading] = useState(false);
 
-  useEffect(() => {
-    fetch(`/api/servers/${id}`)
-      .then(res => res.json())
-      .then(data => setServer(data));
-
-    loadFiles("mods");
-    loadBackups();
-    loadProperties();
-    loadPlayers();
-    loadTunnel();
-  }, [id]);
-
-  // ---------------- FILES HANDLERS ----------------
-  const loadFiles = async (pathStr: string) => {
+  const loadFiles = useCallback(async (pathStr: string) => {
     try {
       const res = await fetch(`/api/servers/${id}/files?path=${encodeURIComponent(pathStr)}`);
+      if (res.status === 401) {
+        router.push("/login");
+        return;
+      }
       const data = await res.json();
-      setFiles(data);
+      if (!res.ok) throw new Error(data.error || "Failed to load files");
+      setFiles(Array.isArray(data) ? data : []);
       setCurrentPath(pathStr);
-    } catch (e) {
-      console.error(e);
+    } catch (e: unknown) {
+      setActionError(e instanceof Error ? e.message : "Failed to load files");
     }
-  };
+  }, [id, router]);
 
+  const loadBackups = useCallback(async () => {
+    try {
+      const res = await fetch(`/api/servers/${id}/backups`);
+      if (!res.ok) return;
+      const data = await res.json();
+      if (Array.isArray(data)) setBackups(data);
+    } catch {}
+  }, [id]);
+
+  const loadProperties = useCallback(async () => {
+    try {
+      const res = await fetch(`/api/servers/${id}/config/properties`);
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data && typeof data === "object") setProperties(data);
+    } catch {}
+  }, [id]);
+
+  const loadPlayers = useCallback(async () => {
+    try {
+      const res = await fetch(`/api/servers/${id}/players`);
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data && Array.isArray(data.players)) setPlayerData(data);
+    } catch {}
+  }, [id]);
+
+  const loadTunnel = useCallback(async () => {
+    try {
+      const res = await fetch(`/api/tunnel/status`);
+      if (!res.ok) return;
+      const data = await res.json();
+      setTunnelInfo(data);
+    } catch {}
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+
+    async function init() {
+      try {
+        const res = await fetch(`/api/servers/${id}`);
+        if (res.status === 401) {
+          router.push("/login");
+          return;
+        }
+        const data = await res.json();
+        if (active && data && !data.error) setServer(data);
+      } catch {}
+
+      if (!active) return;
+      await Promise.all([
+        loadFiles("mods"),
+        loadBackups(),
+        loadProperties(),
+        loadPlayers(),
+        loadTunnel()
+      ]);
+    }
+
+    void init();
+    return () => {
+      active = false;
+    };
+  }, [id, router, loadFiles, loadBackups, loadProperties, loadPlayers, loadTunnel]);
+
+  // ---------------- FILES HANDLERS ----------------
   const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     if (!e.target.files || e.target.files.length === 0) return;
     setUploading(true);
+    setActionError("");
     const formData = new FormData();
     formData.append("file", e.target.files[0]);
     formData.append("path", currentPath);
 
     try {
-      await fetch(`/api/servers/${id}/files/upload`, { method: "POST", body: formData });
-      loadFiles(currentPath);
-    } catch (err) {
-      console.error(err);
+      const res = await fetch(`/api/servers/${id}/files/upload`, { method: "POST", body: formData });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Upload failed");
+      await loadFiles(currentPath);
+    } catch (err: unknown) {
+      setActionError(err instanceof Error ? err.message : "Upload failed");
     }
     setUploading(false);
+    e.target.value = "";
   };
 
   const handleDeleteFile = async (fileName: string) => {
     if (!confirm(`Delete ${fileName}?`)) return;
-    await fetch(`/api/servers/${id}/files/delete`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ filePath: `${currentPath}/${fileName}` })
-    });
-    loadFiles(currentPath);
+    setActionError("");
+    try {
+      const relPath = currentPath ? `${currentPath}/${fileName}` : fileName;
+      const res = await fetch(`/api/servers/${id}/files/delete`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ filePath: relPath })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Delete failed");
+      await loadFiles(currentPath);
+    } catch (err: unknown) {
+      setActionError(err instanceof Error ? err.message : "Delete failed");
+    }
   };
 
   const handleToggleFile = async (fileName: string) => {
+    setActionError("");
     const isDisabled = fileName.endsWith(".disabled");
-    const newName = isDisabled ? fileName.replace(".disabled", "") : `${fileName}.disabled`;
-    await fetch(`/api/servers/${id}/files/rename`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ oldPath: `${currentPath}/${fileName}`, newPath: `${currentPath}/${newName}` })
-    });
-    loadFiles(currentPath);
+    const newName = isDisabled ? fileName.replace(/\.disabled$/, "") : `${fileName}.disabled`;
+    const oldPath = currentPath ? `${currentPath}/${fileName}` : fileName;
+    const newPath = currentPath ? `${currentPath}/${newName}` : newName;
+    try {
+      const res = await fetch(`/api/servers/${id}/files/rename`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ oldPath, newPath })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Rename failed");
+      await loadFiles(currentPath);
+    } catch (err: unknown) {
+      setActionError(err instanceof Error ? err.message : "Rename failed");
+    }
   };
 
   // ---------------- BACKUPS HANDLERS ----------------
-  const loadBackups = async () => {
-    try {
-      const res = await fetch(`/api/servers/${id}/backups`);
-      const data = await res.json();
-      setBackups(data);
-    } catch (e) {}
-  };
-
   const handleCreateBackup = async () => {
     setCreatingBackup(true);
+    setActionError("");
     try {
-      await fetch(`/api/servers/${id}/backups/create`, { method: "POST" });
-      loadBackups();
-    } catch (e) {}
+      const res = await fetch(`/api/servers/${id}/backups/create`, { method: "POST" });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Backup failed");
+      await loadBackups();
+    } catch (err: unknown) {
+      setActionError(err instanceof Error ? err.message : "Backup failed");
+    }
     setCreatingBackup(false);
   };
 
   const handleDeleteBackup = async (fileName: string) => {
     if (!confirm(`Delete backup ${fileName}?`)) return;
-    await fetch(`/api/servers/${id}/backups/delete`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ fileName })
-    });
-    loadBackups();
+    setActionError("");
+    try {
+      const res = await fetch(`/api/servers/${id}/backups/delete`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ fileName })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to delete backup");
+      await loadBackups();
+    } catch (err: unknown) {
+      setActionError(err instanceof Error ? err.message : "Failed to delete backup");
+    }
   };
 
   // ---------------- CONFIG HANDLERS ----------------
-  const loadProperties = async () => {
-    try {
-      const res = await fetch(`/api/servers/${id}/config/properties`);
-      const data = await res.json();
-      setProperties(data);
-    } catch (e) {}
-  };
-
   const handleSaveProperties = async (e: React.FormEvent) => {
     e.preventDefault();
     setSavingConfig(true);
     setConfigMessage("");
     try {
-      await fetch(`/api/servers/${id}/config/properties`, {
+      const res = await fetch(`/api/servers/${id}/config/properties`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ properties })
       });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to save settings.");
       setConfigMessage("Settings saved successfully!");
-    } catch (e) {
-      setConfigMessage("Failed to save settings.");
+    } catch (err: unknown) {
+      setConfigMessage(err instanceof Error ? err.message : "Failed to save settings.");
     }
     setSavingConfig(false);
   };
 
   // ---------------- PLAYERS HANDLERS ----------------
-  const loadPlayers = async () => {
-    try {
-      const res = await fetch(`/api/servers/${id}/players`);
-      const data = await res.json();
-      setPlayerData(data);
-    } catch (e) {}
-  };
-
   const handlePlayerAction = async (action: string, playerName: string) => {
-    await fetch(`/api/servers/${id}/players/action`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action, playerName })
-    });
-    setTimeout(loadPlayers, 1000);
+    setActionError("");
+    try {
+      const res = await fetch(`/api/servers/${id}/players/action`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action, playerName })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Player action failed");
+      setTimeout(loadPlayers, 1000);
+    } catch (err: unknown) {
+      setActionError(err instanceof Error ? err.message : "Player action failed");
+    }
   };
 
   // ---------------- TUNNEL HANDLERS ----------------
-  const loadTunnel = async () => {
-    try {
-      const res = await fetch(`/api/tunnel/status`);
-      const data = await res.json();
-      setTunnelInfo(data);
-    } catch (e) {}
-  };
-
   const handleToggleTunnel = async () => {
     setTunnelLoading(true);
-    const endpoint = tunnelInfo.status === 'running' ? '/api/tunnel/stop' : '/api/tunnel/start';
+    setActionError("");
+    const endpoint = tunnelInfo.status === "running" ? "/api/tunnel/stop" : "/api/tunnel/start";
     try {
-      const res = await fetch(endpoint, { method: 'POST' });
+      const res = await fetch(endpoint, { method: "POST" });
       const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Tunnel operation failed");
       setTunnelInfo(data);
-    } catch (e) {}
+    } catch (err: unknown) {
+      setActionError(err instanceof Error ? err.message : "Tunnel operation failed");
+    }
     setTunnelLoading(false);
   };
 
   if (!server) return <div className="min-h-screen bg-neutral-950 text-white p-10 flex items-center justify-center">Loading...</div>;
 
-  const mapUrl = `http://localhost:${server.mapPort || 8123}`;
+  const mapUrl = `http://${mapHost}:${server.mapPort || 8123}`;
 
   return (
     <div className="min-h-screen text-neutral-100 font-sans p-8 relative overflow-x-hidden">
@@ -222,6 +321,12 @@ export default function ServerSettings({ params }: { params: Promise<{ id: strin
             </div>
           </div>
         </header>
+
+        {actionError && (
+          <div className="mb-6 p-3 bg-red-500/15 border border-red-500/30 text-red-300 rounded-xl text-xs font-pixel">
+            {actionError}
+          </div>
+        )}
 
         {/* Navigation Tabs */}
         <div className="flex gap-2 border-b border-neutral-800/80 mb-8 overflow-x-auto pb-2 font-pixel">
@@ -302,7 +407,7 @@ export default function ServerSettings({ params }: { params: Promise<{ id: strin
                   <button
                     key={folder}
                     onClick={() => loadFiles(folder)}
-                    className={`px-4 py-2 rounded-xl text-xs font-pixel capitalize ${currentPath === folder ? 'bg-indigo-600 text-white' : 'bg-neutral-800/80 text-neutral-400 hover:bg-neutral-700'}`}
+                    className={`px-4 py-2 rounded-xl text-xs font-pixel capitalize ${currentPath === folder ? "bg-indigo-600 text-white" : "bg-neutral-800/80 text-neutral-400 hover:bg-neutral-700"}`}
                   >
                     {folder || "Root"}
                   </button>
@@ -319,17 +424,17 @@ export default function ServerSettings({ params }: { params: Promise<{ id: strin
               ) : (
                 files.map((f) => (
                   <div key={f.name} className="p-4 flex items-center justify-between hover:bg-neutral-800/50 transition-colors">
-                    <span className={`font-medium text-sm ${f.name.endsWith('.disabled') ? 'text-neutral-500 line-through' : 'text-neutral-200'}`}>
+                    <span className={`font-medium text-sm ${f.name.endsWith(".disabled") ? "text-neutral-500 line-through" : "text-neutral-200"}`}>
                       {f.isDirectory ? "📁" : "📄"} {f.name}
                     </span>
                     {!f.isDirectory && (
                       <div className="flex gap-2 font-pixel">
-                        {(f.name.endsWith('.jar') || f.name.endsWith('.disabled')) && (
+                        {(f.name.endsWith(".jar") || f.name.endsWith(".disabled")) && (
                           <button
                             onClick={() => handleToggleFile(f.name)}
-                            className={`px-3 py-1 rounded-lg text-xs ${f.name.endsWith('.disabled') ? 'bg-emerald-500/20 text-emerald-400' : 'bg-amber-500/20 text-amber-400'}`}
+                            className={`px-3 py-1 rounded-lg text-xs ${f.name.endsWith(".disabled") ? "bg-emerald-500/20 text-emerald-400" : "bg-amber-500/20 text-amber-400"}`}
                           >
-                            {f.name.endsWith('.disabled') ? "Enable" : "Disable"}
+                            {f.name.endsWith(".disabled") ? "Enable" : "Disable"}
                           </button>
                         )}
                         <button onClick={() => handleDeleteFile(f.name)} className="p-1 text-red-400 hover:text-red-300">
@@ -393,7 +498,7 @@ export default function ServerSettings({ params }: { params: Promise<{ id: strin
               </button>
             </div>
             {configMessage && <div className="p-3 bg-indigo-500/10 text-indigo-400 border border-indigo-500/20 rounded-xl text-xs font-pixel">{configMessage}</div>}
-            
+
             <div className="grid grid-cols-2 gap-4">
               {["gamemode", "difficulty", "max-players", "pvp", "allow-flight", "online-mode", "motd"].map((key) => (
                 <div key={key} className="space-y-1">
@@ -425,19 +530,22 @@ export default function ServerSettings({ params }: { params: Promise<{ id: strin
               {playerData.players.length === 0 ? (
                 <div className="p-12 text-center text-neutral-500 font-pixel">No players connected right now.</div>
               ) : (
-                playerData.players.map((p: any) => (
-                  <div key={p.name || p} className="p-4 bg-neutral-950/80 border border-neutral-800 rounded-2xl flex items-center justify-between">
-                    <span className="font-semibold text-xs text-neutral-200">{p.name || p}</span>
-                    <div className="flex gap-2 font-pixel">
-                      <button onClick={() => handlePlayerAction('op', p.name || p)} className="px-3 py-1 bg-amber-500/20 text-amber-400 rounded-lg text-xs flex items-center gap-1">
-                        <Shield className="w-3 h-3" /> OP
-                      </button>
-                      <button onClick={() => handlePlayerAction('kick', p.name || p)} className="px-3 py-1 bg-red-500/20 text-red-400 rounded-lg text-xs flex items-center gap-1">
-                        <UserMinus className="w-3 h-3" /> Kick
-                      </button>
+                playerData.players.map((p) => {
+                  const playerName = typeof p === "string" ? p : p.name || "";
+                  return (
+                    <div key={playerName} className="p-4 bg-neutral-950/80 border border-neutral-800 rounded-2xl flex items-center justify-between">
+                      <span className="font-semibold text-xs text-neutral-200">{playerName}</span>
+                      <div className="flex gap-2 font-pixel">
+                        <button onClick={() => handlePlayerAction("op", playerName)} className="px-3 py-1 bg-amber-500/20 text-amber-400 rounded-lg text-xs flex items-center gap-1">
+                          <Shield className="w-3 h-3" /> OP
+                        </button>
+                        <button onClick={() => handlePlayerAction("kick", playerName)} className="px-3 py-1 bg-red-500/20 text-red-400 rounded-lg text-xs flex items-center gap-1">
+                          <UserMinus className="w-3 h-3" /> Kick
+                        </button>
+                      </div>
                     </div>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
           </div>
@@ -454,9 +562,9 @@ export default function ServerSettings({ params }: { params: Promise<{ id: strin
               <button
                 onClick={handleToggleTunnel}
                 disabled={tunnelLoading}
-                className={`px-5 py-2.5 rounded-xl font-semibold text-xs font-pixel transition-colors ${tunnelInfo.status === 'running' ? 'bg-red-600 hover:bg-red-500 text-white' : 'bg-emerald-600 hover:bg-emerald-500 text-white'}`}
+                className={`px-5 py-2.5 rounded-xl font-semibold text-xs font-pixel transition-colors ${tunnelInfo.status === "running" ? "bg-red-600 hover:bg-red-500 text-white" : "bg-emerald-600 hover:bg-emerald-500 text-white"}`}
               >
-                {tunnelLoading ? "Processing..." : tunnelInfo.status === 'running' ? "Stop Tunnel" : "Start Tunnel"}
+                {tunnelLoading ? "Processing..." : tunnelInfo.status === "running" ? "Stop Tunnel" : "Start Tunnel"}
               </button>
             </div>
 

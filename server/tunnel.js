@@ -1,42 +1,83 @@
-const { execSync, exec } = require('child_process');
+const { execFile } = require('child_process');
+const { promisify } = require('util');
 
-function getTunnelStatus() {
+const execFileAsync = promisify(execFile);
+const CONTAINER_NAME = 'playit-agent';
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function inspectContainer() {
   try {
-    const running = execSync("docker inspect -f '{{.State.Running}}' playit-agent 2>/dev/null").toString().trim();
-    if (running === 'true') {
-      const logs = execSync("docker logs --tail 20 playit-agent 2>/dev/null").toString();
-      // Extract secret claim URL if present in logs
+    const { stdout } = await execFileAsync('docker', ['inspect', '-f', '{{.State.Running}}', CONTAINER_NAME]);
+    return { exists: true, running: stdout.trim() === 'true' };
+  } catch {
+    return { exists: false, running: false };
+  }
+}
+
+async function getTunnelStatus() {
+  try {
+    const state = await inspectContainer();
+    if (state.running) {
+      const { stdout, stderr } = await execFileAsync('docker', ['logs', '--tail', '30', CONTAINER_NAME]);
+      const logs = `${stdout}${stderr}`;
       const claimMatch = logs.match(/https:\/\/playit\.gg\/claim\/[a-zA-Z0-9-]+/);
       return {
         status: 'running',
         claimUrl: claimMatch ? claimMatch[0] : null,
-        logs: logs
+        logs
       };
     }
-  } catch (e) {}
+  } catch {
+    // Container not running or docker unavailable
+  }
   return { status: 'stopped', claimUrl: null, logs: '' };
 }
 
-function startTunnel() {
+async function startTunnel() {
   try {
-    const status = getTunnelStatus();
-    if (status.status === 'running') return status;
+    const state = await inspectContainer();
+    if (state.running) {
+      return await getTunnelStatus();
+    }
 
-    // Run playit agent in docker with host network mode so it routes to all local minecraft ports
-    execSync("docker run -d --name playit-agent --net=host ghcr.io/playit-cloud/playit-agent:latest");
-    return getTunnelStatus();
+    if (state.exists) {
+      await execFileAsync('docker', ['start', CONTAINER_NAME]);
+    } else {
+      await execFileAsync('docker', [
+        'run',
+        '-d',
+        '--name',
+        CONTAINER_NAME,
+        '--net=host',
+        'ghcr.io/playit-cloud/playit-agent:latest'
+      ]);
+    }
+
+    // Give playit-agent a brief window to print the claim URL
+    for (let attempt = 0; attempt < 4; attempt++) {
+      await sleep(800);
+      const status = await getTunnelStatus();
+      if (status.claimUrl || status.logs.trim().length > 0) {
+        return status;
+      }
+    }
+
+    return await getTunnelStatus();
   } catch (e) {
     throw new Error('Failed to start playit tunnel: ' + e.message);
   }
 }
 
-function stopTunnel() {
+async function stopTunnel() {
   try {
-    execSync("docker stop playit-agent && docker rm playit-agent 2>/dev/null");
-    return { status: 'stopped' };
-  } catch (e) {
-    return { status: 'stopped' };
+    await execFileAsync('docker', ['rm', '-f', CONTAINER_NAME]);
+  } catch {
+    // Ignore if already removed
   }
+  return { status: 'stopped', claimUrl: null, logs: '' };
 }
 
 module.exports = {

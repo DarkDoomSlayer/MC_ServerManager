@@ -27,8 +27,8 @@ export default function LoginPage() {
       if (!res.ok) throw new Error(data.error || "Invalid password");
 
       router.push("/");
-    } catch (err: any) {
-      setError(err.message);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Login failed");
       setLoading(false);
     }
   };

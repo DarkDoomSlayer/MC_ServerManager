@@ -2,6 +2,17 @@ const Gamedig = require('gamedig');
 const db = require('./database');
 const serverManager = require('./ServerManager');
 
+function validatePlayerName(playerName) {
+  if (typeof playerName !== 'string') {
+    throw new Error('Invalid player name');
+  }
+  const trimmed = playerName.trim();
+  if (!/^[a-zA-Z0-9_ .-]{1,32}$/.test(trimmed)) {
+    throw new Error('Invalid player name format');
+  }
+  return trimmed;
+}
+
 async function getPlayers(serverId) {
   const server = db.getServer(serverId);
   if (!server) throw new Error('Server not found');
@@ -11,7 +22,7 @@ async function getPlayers(serverId) {
     const state = await Gamedig.query({
       type: type,
       host: '127.0.0.1',
-      port: parseInt(server.port)
+      port: parseInt(server.port, 10)
     });
 
     return {
@@ -19,26 +30,29 @@ async function getPlayers(serverId) {
       max: state.maxplayers,
       players: state.players || []
     };
-  } catch (e) {
-    // If gamedig fails because server is starting or query port closed
+  } catch {
     return { online: 0, max: 20, players: [], error: 'Unable to query server status' };
   }
 }
 
 function kickPlayer(serverId, playerName) {
-  return serverManager.sendCommand(serverId, `kick ${playerName}`);
+  const safeName = validatePlayerName(playerName);
+  return serverManager.sendCommand(serverId, `kick ${safeName}`);
 }
 
 function banPlayer(serverId, playerName) {
-  return serverManager.sendCommand(serverId, `ban ${playerName}`);
+  const safeName = validatePlayerName(playerName);
+  return serverManager.sendCommand(serverId, `ban ${safeName}`);
 }
 
 function opPlayer(serverId, playerName) {
-  return serverManager.sendCommand(serverId, `op ${playerName}`);
+  const safeName = validatePlayerName(playerName);
+  return serverManager.sendCommand(serverId, `op ${safeName}`);
 }
 
 function deopPlayer(serverId, playerName) {
-  return serverManager.sendCommand(serverId, `deop ${playerName}`);
+  const safeName = validatePlayerName(playerName);
+  return serverManager.sendCommand(serverId, `deop ${safeName}`);
 }
 
 module.exports = {

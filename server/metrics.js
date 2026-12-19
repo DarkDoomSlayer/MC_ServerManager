@@ -1,32 +1,42 @@
-const { exec } = require('child_process');
+const { execFile } = require('child_process');
 
 function startMetricsBroadcaster(io, intervalMs = 3000) {
+  let isCollecting = false;
+
   setInterval(() => {
-    // Run docker stats in non-streaming mode
-    exec('docker stats --no-stream --format "{{.Name}}|{{.CPUPerc}}|{{.MemUsage}}|{{.MemPerc}}"', (err, stdout) => {
-      if (err || !stdout) return;
+    if (isCollecting) return;
+    if (!io.engine || io.engine.clientsCount === 0) return;
 
-      const lines = stdout.trim().split('\n');
-      const statsMap = {};
+    isCollecting = true;
+    execFile(
+      'docker',
+      ['stats', '--no-stream', '--format', '{{.Name}}|{{.CPUPerc}}|{{.MemUsage}}|{{.MemPerc}}'],
+      { timeout: 5000 },
+      (err, stdout) => {
+        isCollecting = false;
+        if (err || !stdout) return;
 
-      lines.forEach(line => {
-        const parts = line.split('|');
-        if (parts.length >= 4) {
-          const containerName = parts[0].trim();
-          // Extract server ID if container matches mc-server-<id>
-          if (containerName.startsWith('mc-server-')) {
-            const id = containerName.replace('mc-server-', '');
-            statsMap[id] = {
-              cpu: parts[1].trim(),
-              memUsage: parts[2].trim(),
-              memPerc: parts[3].trim()
-            };
+        const lines = stdout.trim().split('\n');
+        const statsMap = {};
+
+        lines.forEach((line) => {
+          const parts = line.split('|');
+          if (parts.length >= 4) {
+            const containerName = parts[0].trim();
+            if (containerName.startsWith('mc-server-')) {
+              const id = containerName.replace('mc-server-', '');
+              statsMap[id] = {
+                cpu: parts[1].trim(),
+                memUsage: parts[2].trim(),
+                memPerc: parts[3].trim()
+              };
+            }
           }
-        }
-      });
+        });
 
-      io.emit('metrics', statsMap);
-    });
+        io.emit('metrics', statsMap);
+      }
+    );
   }, intervalMs);
 }
 

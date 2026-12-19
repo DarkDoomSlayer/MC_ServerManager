@@ -28,6 +28,10 @@ function createBackup(serverId) {
       resolve({ fileName, size: archive.pointer() });
     });
 
+    output.on('error', (err) => {
+      reject(err);
+    });
+
     archive.on('error', (err) => {
       reject(err);
     });
@@ -52,8 +56,8 @@ function listBackups(serverId) {
   const files = fs.readdirSync(backupDir);
 
   return files
-    .filter(f => f.endsWith('.zip'))
-    .map(f => {
+    .filter((f) => f.endsWith('.zip'))
+    .map((f) => {
       const stats = fs.statSync(path.join(backupDir, f));
       return {
         name: f,
@@ -67,8 +71,17 @@ function listBackups(serverId) {
 function deleteBackup(serverId, fileName) {
   const server = db.getServer(serverId);
   if (!server) throw new Error('Server not found');
+  if (typeof fileName !== 'string' || !fileName.endsWith('.zip') || path.basename(fileName) !== fileName) {
+    throw new Error('Invalid backup filename');
+  }
 
-  const filePath = path.join(getBackupsDir(server.path), fileName);
+  const backupDir = path.resolve(getBackupsDir(server.path));
+  const filePath = path.resolve(backupDir, fileName);
+
+  if (!filePath.startsWith(backupDir + path.sep)) {
+    throw new Error('Invalid backup path');
+  }
+
   if (fs.existsSync(filePath)) {
     fs.unlinkSync(filePath);
   }

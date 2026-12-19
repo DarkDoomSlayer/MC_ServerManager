@@ -15,6 +15,7 @@
 # temporary files
 /tmp/
 *.log
+/public/cache/
 
 # server instances (don't commit actual server worlds)
 /Servers/*
