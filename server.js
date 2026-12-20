@@ -9,6 +9,7 @@ const auth = require('./server/auth');
 const metrics = require('./server/metrics');
 const players = require('./server/players');
 const backups = require('./server/backups');
+const worlds = require('./server/worlds');
 const configEditor = require('./server/configEditor');
 const tunnel = require('./server/tunnel');
 const autoScanner = require('./server/autoScanner');
@@ -48,6 +49,15 @@ function sanitizeFolderName(name) {
     throw new Error('Invalid server name');
   }
   return cleaned;
+}
+
+function sanitizeSlug(name) {
+  return String(name || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 32);
 }
 
 function parsePort(value, label = 'port') {
@@ -187,7 +197,7 @@ app.prepare().then(() => {
   });
 
   server.post('/api/servers', (req, res) => {
-    const { name, type, engine, modpackUrl, version, path: srvPath, port, mapPort } = req.body || {};
+    const { name, type, engine, modpackUrl, version, path: srvPath, port, mapPort, connectAddress } = req.body || {};
     try {
       if (!name || !type || !version || !srvPath) {
         return res.status(400).json({ error: 'Missing required server fields' });
@@ -202,9 +212,26 @@ app.prepare().then(() => {
         version: String(version).trim(),
         path: path.resolve(srvPath),
         port: parsedPort,
-        mapPort: parsedMapPort
+        mapPort: parsedMapPort,
+        connectAddress: connectAddress ? String(connectAddress).trim() : null
       });
       res.json({ id, success: true });
+    } catch (e) {
+      res.status(400).json({ error: e.message });
+    }
+  });
+
+  server.put('/api/servers/:id/address', (req, res) => {
+    try {
+      const id = parseInt(req.params.id, 10);
+      const srv = db.getServer(id);
+      if (!srv) return res.status(404).json({ error: 'Server not found' });
+      const raw = String(req.body?.connectAddress ?? '').trim();
+      if (raw && !/^[a-zA-Z0-9.-]+(?::\d{1,5})?$/.test(raw)) {
+        return res.status(400).json({ error: 'Invalid domain/address format' });
+      }
+      db.updateServerConnectAddress(id, raw || null);
+      res.json({ success: true, connectAddress: raw || null });
     } catch (e) {
       res.status(400).json({ error: e.message });
     }
@@ -276,7 +303,7 @@ app.prepare().then(() => {
   });
 
   server.post('/api/install', (req, res) => {
-    const { name, type, engine, modpackUrl, version, port, mapPort } = req.body || {};
+    const { name, type, engine, modpackUrl, version, port, mapPort, connectAddress } = req.body || {};
     try {
       const folderName = sanitizeFolderName(name);
       if (type !== 'java' && type !== 'bedrock') {
@@ -314,6 +341,15 @@ app.prepare().then(() => {
         fs.mkdirSync(serverPath, { recursive: true });
       }
 
+      // Auto-assign subdomain for mc-router when MC_BASE_DOMAIN is configured
+      const baseDomain = (process.env.MC_BASE_DOMAIN || '').trim();
+      const rawConnect = String(connectAddress || '').trim();
+      const autoConnect =
+        rawConnect ||
+        (type === 'java' && baseDomain && sanitizeSlug(name)
+          ? `${sanitizeSlug(name)}.${baseDomain}`
+          : null);
+
       const id = db.addServer({
         name: String(name).trim(),
         type,
@@ -322,9 +358,10 @@ app.prepare().then(() => {
         version: String(version || 'LATEST').trim(),
         path: serverPath,
         port: parsedPort,
-        mapPort: parsedMapPort
+        mapPort: parsedMapPort,
+        connectAddress: autoConnect
       });
-      res.json({ id, success: true });
+      res.json({ id, success: true, connectAddress: autoConnect });
     } catch (e) {
       res.status(400).json({ error: e.message });
     }
@@ -339,12 +376,91 @@ app.prepare().then(() => {
       const dirPath = resolveSafePath(serverData.path, req.query.path || '');
       if (!fs.existsSync(dirPath)) return res.json([]);
 
-      const items = fs.readdirSync(dirPath, { withFileTypes: true }).map((dirent) => ({
-        name: dirent.name,
-        isDirectory: dirent.isDirectory(),
-        size: dirent.isDirectory() ? 0 : fs.statSync(path.join(dirPath, dirent.name)).size
-      }));
+      const items = fs
+        .readdirSync(dirPath, { withFileTypes: true })
+        .map((dirent) => ({
+          name: dirent.name,
+          isDirectory: dirent.isDirectory(),
+          size: dirent.isDirectory() ? 0 : fs.statSync(path.join(dirPath, dirent.name)).size
+        }))
+        .sort((a, b) => {
+          if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1;
+          return a.name.localeCompare(b.name);
+        });
       res.json(items);
+    } catch (e) {
+      res.status(400).json({ error: e.message });
+    }
+  });
+
+  server.get('/api/servers/:id/files/content', (req, res) => {
+    try {
+      const serverData = db.getServer(parseInt(req.params.id, 10));
+      if (!serverData) return res.status(404).json({ error: 'Server not found' });
+      const relPath = String(req.query.path || '');
+      if (!relPath) return res.status(400).json({ error: 'Missing path' });
+
+      const targetPath = resolveSafePath(serverData.path, relPath);
+      if (!fs.existsSync(targetPath) || fs.lstatSync(targetPath).isDirectory()) {
+        return res.status(404).json({ error: 'File not found' });
+      }
+      const stat = fs.statSync(targetPath);
+      if (stat.size > 512 * 1024) {
+        return res.status(413).json({ error: 'File is too large to edit inline (max 512 KB). Download it instead.' });
+      }
+      const content = fs.readFileSync(targetPath, 'utf8');
+      res.json({ path: relPath, content, size: stat.size });
+    } catch (e) {
+      res.status(400).json({ error: e.message });
+    }
+  });
+
+  server.post('/api/servers/:id/files/content', (req, res) => {
+    try {
+      const serverData = db.getServer(parseInt(req.params.id, 10));
+      if (!serverData) return res.status(404).json({ error: 'Server not found' });
+      const { filePath, content } = req.body || {};
+      if (!filePath || typeof content !== 'string') {
+        return res.status(400).json({ error: 'Missing filePath or content' });
+      }
+      const targetPath = resolveSafePath(serverData.path, filePath);
+      if (fs.existsSync(targetPath) && fs.lstatSync(targetPath).isDirectory()) {
+        return res.status(400).json({ error: 'Cannot write to a directory' });
+      }
+      fs.writeFileSync(targetPath, content, 'utf8');
+      res.json({ success: true });
+    } catch (e) {
+      res.status(400).json({ error: e.message });
+    }
+  });
+
+  server.get('/api/servers/:id/files/download', (req, res) => {
+    try {
+      const serverData = db.getServer(parseInt(req.params.id, 10));
+      if (!serverData) return res.status(404).json({ error: 'Server not found' });
+      const relPath = String(req.query.path || '');
+      if (!relPath) return res.status(400).json({ error: 'Missing path' });
+
+      const targetPath = resolveSafePath(serverData.path, relPath);
+      if (!fs.existsSync(targetPath) || fs.lstatSync(targetPath).isDirectory()) {
+        return res.status(404).json({ error: 'File not found' });
+      }
+      return res.download(targetPath, path.basename(targetPath));
+    } catch (e) {
+      res.status(400).json({ error: e.message });
+    }
+  });
+
+  server.post('/api/servers/:id/files/mkdir', (req, res) => {
+    try {
+      const serverData = db.getServer(parseInt(req.params.id, 10));
+      if (!serverData) return res.status(404).json({ error: 'Server not found' });
+      const relPath = String(req.body?.dirPath || '').trim();
+      if (!relPath) return res.status(400).json({ error: 'Missing dirPath' });
+
+      const targetPath = resolveSafePath(serverData.path, relPath);
+      fs.mkdirSync(targetPath, { recursive: true });
+      res.json({ success: true });
     } catch (e) {
       res.status(400).json({ error: e.message });
     }
@@ -484,6 +600,65 @@ app.prepare().then(() => {
     }
   });
 
+  server.get('/api/servers/:id/backups/download', (req, res) => {
+    try {
+      const id = parseInt(req.params.id, 10);
+      const serverData = db.getServer(id);
+      if (!serverData) return res.status(404).json({ error: 'Server not found' });
+      const fileName = String(req.query.fileName || '');
+      if (!fileName.endsWith('.zip') || path.basename(fileName) !== fileName) {
+        return res.status(400).json({ error: 'Invalid backup filename' });
+      }
+      const backupFile = resolveSafePath(path.join(serverData.path, 'backups'), fileName);
+      if (!fs.existsSync(backupFile)) {
+        return res.status(404).json({ error: 'Backup not found' });
+      }
+      return res.download(backupFile, fileName);
+    } catch (e) {
+      res.status(400).json({ error: e.message });
+    }
+  });
+
+  // ---------------- WORLDS MANAGEMENT API ----------------
+  server.get('/api/servers/:id/worlds', (req, res) => {
+    try {
+      res.json(worlds.listWorlds(parseInt(req.params.id, 10)));
+    } catch (e) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  server.post('/api/servers/:id/worlds/create', async (req, res) => {
+    try {
+      const result = await worlds.createWorld(parseInt(req.params.id, 10), req.body || {});
+      res.json({ success: true, ...result });
+    } catch (e) {
+      res.status(400).json({ error: e.message });
+    }
+  });
+
+  server.post('/api/servers/:id/worlds/switch', async (req, res) => {
+    try {
+      const result = await worlds.switchWorld(parseInt(req.params.id, 10), req.body?.worldName);
+      res.json({ success: true, ...result });
+    } catch (e) {
+      res.status(400).json({ error: e.message });
+    }
+  });
+
+  server.post('/api/servers/:id/worlds/delete', async (req, res) => {
+    try {
+      const result = await worlds.deleteWorld(
+        parseInt(req.params.id, 10),
+        req.body?.worldName,
+        Boolean(req.body?.regenerateIfActive)
+      );
+      res.json({ success: true, ...result });
+    } catch (e) {
+      res.status(400).json({ error: e.message });
+    }
+  });
+
   // ---------------- LIVE MAP STATUS & HTTPS-SAFE PROXY ----------------
   server.get('/api/servers/:id/map-status', (req, res) => {
     const id = parseInt(req.params.id, 10);
@@ -555,9 +730,26 @@ app.prepare().then(() => {
   });
 
   // ---------------- CONFIG EDITOR API ----------------
-  server.get('/api/servers/:id/config/properties', (req, res) => {
+  server.get('/api/servers/:id/config/properties', async (req, res) => {
     try {
-      res.json(configEditor.getServerProperties(parseInt(req.params.id, 10)));
+      const id = parseInt(req.params.id, 10);
+      const props = configEditor.getServerProperties(id);
+
+      // Override difficulty with live in-game value via RCON (world/level.dat can differ from server.properties)
+      const srv = db.getServer(id);
+      if (srv && srv.type === 'java' && srv.status === 'online') {
+        try {
+          const out = await serverManager.sendCommand(id, 'difficulty');
+          const match = String(out || '').match(/The difficulty is\s+(Peaceful|Easy|Normal|Hard)/i);
+          if (match) {
+            props.difficulty = match[1].toLowerCase();
+          }
+        } catch {
+          // Fallback to server.properties value
+        }
+      }
+
+      res.json(props);
     } catch (e) {
       res.status(500).json({ error: e.message });
     }

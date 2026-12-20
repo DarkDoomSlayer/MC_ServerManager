@@ -1,7 +1,7 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { Play, Square, Terminal as TerminalIcon, Plus, Settings, LogOut, Cpu, HardDrive, Key, ShieldAlert, X, Map, Trash2 } from "lucide-react";
+import { useEffect, useState, useSyncExternalStore } from "react";
+import { Play, Square, Terminal as TerminalIcon, Plus, Settings, LogOut, Cpu, HardDrive, Key, ShieldAlert, X, Map, Trash2, Copy, Check } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { io } from "socket.io-client";
@@ -15,7 +15,19 @@ interface ServerItem {
   version: string;
   port: number;
   mapPort?: number;
+  connectAddress?: string | null;
   status: string;
+}
+
+function getDefaultConnectAddress(server: ServerItem, currentHost: string) {
+  if (server.connectAddress && server.connectAddress.trim()) {
+    return server.connectAddress.trim();
+  }
+  const cleanHost = currentHost.replace(/^mc\./i, "") || "localhost";
+  const isDefaultPort =
+    (server.type === "java" && Number(server.port) === 25565) ||
+    (server.type === "bedrock" && Number(server.port) === 19132);
+  return isDefaultPort ? cleanHost : `${cleanHost}:${server.port}`;
 }
 
 interface MetricItem {
@@ -30,6 +42,12 @@ export default function Home() {
   const [metricsMap, setMetricsMap] = useState<Record<string, MetricItem>>({});
   const [isDefaultPassword, setIsDefaultPassword] = useState(false);
   const [actionError, setActionError] = useState("");
+  const [copiedId, setCopiedId] = useState<number | null>(null);
+  const currentHost = useSyncExternalStore(
+    () => () => {},
+    () => window.location.hostname || "localhost",
+    () => "localhost"
+  );
 
   // Modal State
   const [showPasswordModal, setShowPasswordModal] = useState(false);
@@ -160,6 +178,16 @@ export default function Home() {
     setPassLoading(false);
   };
 
+  const handleCopyAddress = async (id: number, address: string) => {
+    try {
+      await navigator.clipboard.writeText(address);
+      setCopiedId(id);
+      setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1500);
+    } catch {
+      setActionError("Could not copy address to clipboard.");
+    }
+  };
+
   const handleScanServers = async () => {
     setActionError("");
     try {
@@ -262,6 +290,27 @@ export default function Home() {
                         </span>
                       </div>
                     </div>
+
+                    {/* Connect Address (Domain / Port) */}
+                    {(() => {
+                      const connectAddr = getDefaultConnectAddress(server, currentHost);
+                      return (
+                        <div className="mb-3 px-3 py-2 bg-neutral-950/80 border border-neutral-800 rounded-xl flex items-center justify-between gap-2 relative z-10">
+                          <div className="min-w-0">
+                            <span className="block text-[10px] font-pixel text-neutral-500 uppercase">Connect Address</span>
+                            <code className="text-xs font-mono text-emerald-400 truncate block">{connectAddr}</code>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyAddress(server.id, connectAddr)}
+                            className="p-1.5 rounded-lg bg-neutral-800/80 hover:bg-neutral-700 text-neutral-300 hover:text-white transition-colors shrink-0"
+                            title="Copy connect address"
+                          >
+                            {copiedId === server.id ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                          </button>
+                        </div>
+                      );
+                    })()}
 
                     {/* Container Stats (CPU & RAM) */}
                     {server.status === 'online' && metrics && (
