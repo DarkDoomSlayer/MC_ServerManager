@@ -1,6 +1,6 @@
 const express = require('express');
 const next = require('next');
-const { createServer } = require('http');
+const { createServer, request: httpRequest } = require('http');
 const { Server } = require('socket.io');
 const cookieParser = require('cookie-parser');
 const db = require('./server/database');
@@ -23,6 +23,7 @@ const app = next({ dev });
 const handle = app.getRequestHandler();
 
 const port = process.env.PORT || 3000;
+const host = process.env.HOST || '127.0.0.1';
 const upload = multer({
   dest: os.tmpdir(),
   limits: { fileSize: 512 * 1024 * 1024 } // 512 MB max upload
@@ -59,6 +60,7 @@ function parsePort(value, label = 'port') {
 
 app.prepare().then(() => {
   const server = express();
+  server.set('trust proxy', 1);
   server.use(express.json());
   server.use(cookieParser());
   server.use(express.static(path.join(__dirname, 'public')));
@@ -107,6 +109,7 @@ app.prepare().then(() => {
       res.cookie('token', token, {
         httpOnly: true,
         sameSite: 'lax',
+        secure: req.secure || req.headers['x-forwarded-proto'] === 'https',
         maxAge: 7 * 24 * 3600 * 1000
       });
       return res.json({ success: true, token });
@@ -472,6 +475,85 @@ app.prepare().then(() => {
     }
   });
 
+  server.post('/api/servers/:id/backups/restore', async (req, res) => {
+    try {
+      const result = await backups.restoreBackup(parseInt(req.params.id, 10), req.body?.fileName);
+      res.json({ success: true, ...result });
+    } catch (e) {
+      res.status(400).json({ error: e.message });
+    }
+  });
+
+  // ---------------- LIVE MAP STATUS & HTTPS-SAFE PROXY ----------------
+  server.get('/api/servers/:id/map-status', (req, res) => {
+    const id = parseInt(req.params.id, 10);
+    const srv = db.getServer(id);
+    if (!srv) return res.status(404).json({ error: 'Server not found' });
+
+    const mapPort = Number(srv.mapPort) || 8123;
+    const probe = httpRequest(
+      { host: '127.0.0.1', port: mapPort, path: '/', method: 'HEAD', timeout: 2000 },
+      (upstream) => {
+        upstream.resume();
+        res.json({ available: true, mapPort, statusCode: upstream.statusCode });
+      }
+    );
+    probe.on('timeout', () => {
+      probe.destroy();
+      res.json({ available: false, mapPort });
+    });
+    probe.on('error', () => {
+      res.json({ available: false, mapPort });
+    });
+    probe.end();
+  });
+
+  server.use('/api/servers/:id/map', (req, res) => {
+    const id = parseInt(req.params.id, 10);
+    const srv = db.getServer(id);
+    if (!srv) return res.status(404).send('Server not found');
+
+    // Ensure trailing slash on root map path so relative assets resolve inside /api/servers/:id/map/
+    if (req.originalUrl === `/api/servers/${id}/map`) {
+      return res.redirect(302, `/api/servers/${id}/map/`);
+    }
+
+    const mapPort = Number(srv.mapPort) || 8123;
+    const upstreamPath = req.url || '/';
+
+    const proxyReq = httpRequest(
+      {
+        host: '127.0.0.1',
+        port: mapPort,
+        path: upstreamPath,
+        method: req.method,
+        headers: {
+          ...req.headers,
+          host: `127.0.0.1:${mapPort}`
+        },
+        timeout: 15000
+      },
+      (proxyRes) => {
+        const headers = { ...proxyRes.headers };
+        delete headers['x-frame-options'];
+        res.writeHead(proxyRes.statusCode || 200, headers);
+        proxyRes.pipe(res);
+      }
+    );
+
+    proxyReq.on('error', () => {
+      if (!res.headersSent) {
+        res.status(502).send('Live map service is not responding on port ' + mapPort);
+      }
+    });
+
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      req.pipe(proxyReq);
+    } else {
+      proxyReq.end();
+    }
+  });
+
   // ---------------- CONFIG EDITOR API ----------------
   server.get('/api/servers/:id/config/properties', (req, res) => {
     try {
@@ -481,10 +563,27 @@ app.prepare().then(() => {
     }
   });
 
-  server.post('/api/servers/:id/config/properties', (req, res) => {
+  server.post('/api/servers/:id/config/properties', async (req, res) => {
     try {
-      configEditor.updateServerProperties(parseInt(req.params.id, 10), req.body?.properties);
-      res.json({ success: true });
+      const id = parseInt(req.params.id, 10);
+      const props = req.body?.properties;
+      configEditor.updateServerProperties(id, props);
+
+      const liveApplied = [];
+      const srv = db.getServer(id);
+      if (srv && srv.type === 'java' && srv.status === 'online' && props) {
+        const validDiffs = ['peaceful', 'easy', 'normal', 'hard'];
+        if (validDiffs.includes(String(props.difficulty || '').toLowerCase())) {
+          try {
+            await serverManager.sendCommand(id, `difficulty ${String(props.difficulty).toLowerCase()}`);
+            liveApplied.push('difficulty');
+          } catch {
+            // RCON might be unavailable; property is still saved to server.properties
+          }
+        }
+      }
+
+      res.json({ success: true, liveApplied });
     } catch (e) {
       res.status(400).json({ error: e.message });
     }
@@ -520,9 +619,9 @@ app.prepare().then(() => {
     return handle(req, res);
   });
 
-  httpServer.listen(port, (err) => {
+  httpServer.listen(port, host, (err) => {
     if (err) throw err;
-    console.log(`> Dashboard ready on http://localhost:${port}`);
+    console.log(`> Dashboard ready on http://${host}:${port}`);
   });
 }).catch((ex) => {
   console.error(ex.stack);

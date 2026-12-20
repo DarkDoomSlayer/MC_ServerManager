@@ -1,9 +1,27 @@
 "use client";
 
-import { useEffect, useState, useCallback, use, useSyncExternalStore } from "react";
+import { useEffect, useState, useCallback, use } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
-import { Folder, HardDrive, Sliders, Users, Globe, ArrowLeft, Upload, Trash2, Shield, UserMinus, Map, ExternalLink } from "lucide-react";
+import {
+  Folder,
+  HardDrive,
+  Sliders,
+  Users,
+  Globe,
+  ArrowLeft,
+  Upload,
+  Trash2,
+  Shield,
+  ShieldOff,
+  UserMinus,
+  Ban,
+  Map,
+  ExternalLink,
+  RotateCcw,
+  RefreshCw,
+  AlertTriangle
+} from "lucide-react";
 import RotatingBackground from "../../../components/RotatingBackground";
 
 interface ServerDetail {
@@ -30,18 +48,28 @@ interface PlayerEntry {
   name?: string;
 }
 
+const PROPERTY_DEFAULTS: Record<string, string> = {
+  gamemode: "survival",
+  difficulty: "normal",
+  "max-players": "20",
+  pvp: "true",
+  "allow-flight": "false",
+  "online-mode": "true",
+  "white-list": "false",
+  hardcore: "false",
+  "view-distance": "10",
+  "simulation-distance": "10",
+  motd: "A Minecraft Server"
+};
+
 export default function ServerSettings({ params }: { params: Promise<{ id: string }> }) {
   const { id } = use(params);
   const router = useRouter();
 
   const [activeTab, setActiveTab] = useState<"files" | "backups" | "config" | "players" | "map" | "tunnel">("files");
   const [server, setServer] = useState<ServerDetail | null>(null);
-  const mapHost = useSyncExternalStore(
-    () => () => {},
-    () => window.location.hostname || "localhost",
-    () => "localhost"
-  );
   const [actionError, setActionError] = useState("");
+  const [actionSuccess, setActionSuccess] = useState("");
 
   // Files state
   const [files, setFiles] = useState<FileItem[]>([]);
@@ -51,6 +79,7 @@ export default function ServerSettings({ params }: { params: Promise<{ id: strin
   // Backups state
   const [backups, setBackups] = useState<BackupItem[]>([]);
   const [creatingBackup, setCreatingBackup] = useState(false);
+  const [restoringBackup, setRestoringBackup] = useState<string | null>(null);
 
   // Config state
   const [properties, setProperties] = useState<Record<string, string>>({});
@@ -62,6 +91,13 @@ export default function ServerSettings({ params }: { params: Promise<{ id: strin
     online: 0,
     max: 20,
     players: []
+  });
+
+  // Live Map status
+  const [mapStatus, setMapStatus] = useState<{ checking: boolean; available: boolean; mapPort: number }>({
+    checking: true,
+    available: false,
+    mapPort: 8123
   });
 
   // Tunnel state
@@ -102,7 +138,9 @@ export default function ServerSettings({ params }: { params: Promise<{ id: strin
       const res = await fetch(`/api/servers/${id}/config/properties`);
       if (!res.ok) return;
       const data = await res.json();
-      if (data && typeof data === "object") setProperties(data);
+      if (data && typeof data === "object") {
+        setProperties({ ...PROPERTY_DEFAULTS, ...data });
+      }
     } catch {}
   }, [id]);
 
@@ -113,6 +151,25 @@ export default function ServerSettings({ params }: { params: Promise<{ id: strin
       const data = await res.json();
       if (data && Array.isArray(data.players)) setPlayerData(data);
     } catch {}
+  }, [id]);
+
+  const loadMapStatus = useCallback(async () => {
+    setMapStatus((prev) => ({ ...prev, checking: true }));
+    try {
+      const res = await fetch(`/api/servers/${id}/map-status`);
+      if (!res.ok) {
+        setMapStatus((prev) => ({ ...prev, checking: false, available: false }));
+        return;
+      }
+      const data = await res.json();
+      setMapStatus({
+        checking: false,
+        available: Boolean(data.available),
+        mapPort: Number(data.mapPort) || 8123
+      });
+    } catch {
+      setMapStatus((prev) => ({ ...prev, checking: false, available: false }));
+    }
   }, [id]);
 
   const loadTunnel = useCallback(async () => {
@@ -144,6 +201,7 @@ export default function ServerSettings({ params }: { params: Promise<{ id: strin
         loadBackups(),
         loadProperties(),
         loadPlayers(),
+        loadMapStatus(),
         loadTunnel()
       ]);
     }
@@ -152,13 +210,23 @@ export default function ServerSettings({ params }: { params: Promise<{ id: strin
     return () => {
       active = false;
     };
-  }, [id, router, loadFiles, loadBackups, loadProperties, loadPlayers, loadTunnel]);
+  }, [id, router, loadFiles, loadBackups, loadProperties, loadPlayers, loadMapStatus, loadTunnel]);
+
+  // Auto-refresh live players every 10s when viewing Players tab
+  useEffect(() => {
+    if (activeTab !== "players") return;
+    const timer = setInterval(() => {
+      void loadPlayers();
+    }, 10000);
+    return () => clearInterval(timer);
+  }, [activeTab, loadPlayers]);
 
   // ---------------- FILES HANDLERS ----------------
   const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     if (!e.target.files || e.target.files.length === 0) return;
     setUploading(true);
     setActionError("");
+    setActionSuccess("");
     const formData = new FormData();
     formData.append("file", e.target.files[0]);
     formData.append("path", currentPath);
@@ -217,10 +285,12 @@ export default function ServerSettings({ params }: { params: Promise<{ id: strin
   const handleCreateBackup = async () => {
     setCreatingBackup(true);
     setActionError("");
+    setActionSuccess("");
     try {
       const res = await fetch(`/api/servers/${id}/backups/create`, { method: "POST" });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Backup failed");
+      setActionSuccess(`Backup created: ${data.fileName}`);
       await loadBackups();
     } catch (err: unknown) {
       setActionError(err instanceof Error ? err.message : "Backup failed");
@@ -228,9 +298,41 @@ export default function ServerSettings({ params }: { params: Promise<{ id: strin
     setCreatingBackup(false);
   };
 
+  const handleRestoreBackup = async (fileName: string) => {
+    if (
+      !confirm(
+        `Restore backup "${fileName}"? The server will stop temporarily, replace current files (keeping backups/), and restart if it was running.`
+      )
+    ) {
+      return;
+    }
+    setRestoringBackup(fileName);
+    setActionError("");
+    setActionSuccess("");
+    try {
+      const res = await fetch(`/api/servers/${id}/backups/restore`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ fileName })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to restore backup");
+      setActionSuccess(
+        data.restarted
+          ? `Backup "${fileName}" restored and server is restarting.`
+          : `Backup "${fileName}" restored successfully.`
+      );
+      await loadProperties();
+    } catch (err: unknown) {
+      setActionError(err instanceof Error ? err.message : "Failed to restore backup");
+    }
+    setRestoringBackup(null);
+  };
+
   const handleDeleteBackup = async (fileName: string) => {
     if (!confirm(`Delete backup ${fileName}?`)) return;
     setActionError("");
+    setActionSuccess("");
     try {
       const res = await fetch(`/api/servers/${id}/backups/delete`, {
         method: "POST",
@@ -258,7 +360,11 @@ export default function ServerSettings({ params }: { params: Promise<{ id: strin
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Failed to save settings.");
-      setConfigMessage("Settings saved successfully!");
+      const liveText =
+        Array.isArray(data.liveApplied) && data.liveApplied.length > 0
+          ? ` Applied live: ${data.liveApplied.join(", ")}. Restart server for other changes.`
+          : " Restart the server to apply changes.";
+      setConfigMessage(`Settings saved successfully!${liveText}`);
     } catch (err: unknown) {
       setConfigMessage(err instanceof Error ? err.message : "Failed to save settings.");
     }
@@ -268,6 +374,7 @@ export default function ServerSettings({ params }: { params: Promise<{ id: strin
   // ---------------- PLAYERS HANDLERS ----------------
   const handlePlayerAction = async (action: string, playerName: string) => {
     setActionError("");
+    setActionSuccess("");
     try {
       const res = await fetch(`/api/servers/${id}/players/action`, {
         method: "POST",
@@ -276,7 +383,8 @@ export default function ServerSettings({ params }: { params: Promise<{ id: strin
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Player action failed");
-      setTimeout(loadPlayers, 1000);
+      setActionSuccess(`Executed "${action}" on ${playerName}.`);
+      setTimeout(() => void loadPlayers(), 1000);
     } catch (err: unknown) {
       setActionError(err instanceof Error ? err.message : "Player action failed");
     }
@@ -300,7 +408,7 @@ export default function ServerSettings({ params }: { params: Promise<{ id: strin
 
   if (!server) return <div className="min-h-screen bg-neutral-950 text-white p-10 flex items-center justify-center">Loading...</div>;
 
-  const mapUrl = `http://${mapHost}:${server.mapPort || 8123}`;
+  const mapProxyUrl = `/api/servers/${id}/map/`;
 
   return (
     <div className="min-h-screen text-neutral-100 font-sans p-8 relative overflow-x-hidden">
@@ -323,8 +431,13 @@ export default function ServerSettings({ params }: { params: Promise<{ id: strin
         </header>
 
         {actionError && (
-          <div className="mb-6 p-3 bg-red-500/15 border border-red-500/30 text-red-300 rounded-xl text-xs font-pixel">
+          <div className="mb-4 p-3 bg-red-500/15 border border-red-500/30 text-red-300 rounded-xl text-xs font-pixel">
             {actionError}
+          </div>
+        )}
+        {actionSuccess && (
+          <div className="mb-4 p-3 bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 rounded-xl text-xs font-pixel">
+            {actionSuccess}
           </div>
         )}
 
@@ -337,7 +450,10 @@ export default function ServerSettings({ params }: { params: Promise<{ id: strin
             <Folder className="w-4 h-4" /> Mods & Files
           </button>
           <button
-            onClick={() => setActiveTab("map")}
+            onClick={() => {
+              setActiveTab("map");
+              void loadMapStatus();
+            }}
             className={`flex items-center gap-2 px-5 py-3 rounded-2xl font-medium text-xs transition-colors ${activeTab === "map" ? "bg-indigo-600 text-white shadow-lg shadow-indigo-950/50" : "bg-neutral-900/80 text-neutral-400 hover:text-white backdrop-blur-md"}`}
           >
             <Map className="w-4 h-4" /> Live Map (Dynmap)
@@ -355,7 +471,10 @@ export default function ServerSettings({ params }: { params: Promise<{ id: strin
             <Sliders className="w-4 h-4" /> Server Properties
           </button>
           <button
-            onClick={() => setActiveTab("players")}
+            onClick={() => {
+              setActiveTab("players");
+              void loadPlayers();
+            }}
             className={`flex items-center gap-2 px-5 py-3 rounded-2xl font-medium text-xs transition-colors ${activeTab === "players" ? "bg-indigo-600 text-white shadow-lg shadow-indigo-950/50" : "bg-neutral-900/80 text-neutral-400 hover:text-white backdrop-blur-md"}`}
           >
             <Users className="w-4 h-4" /> Players ({playerData.online})
@@ -376,25 +495,54 @@ export default function ServerSettings({ params }: { params: Promise<{ id: strin
                 <h3 className="text-lg font-bold text-white font-pixel flex items-center gap-2">
                   <Map className="w-5 h-5 text-indigo-400" /> REAL-TIME LIVE MAP (DYNMAP / BLUEMAP)
                 </h3>
-                <p className="text-xs text-neutral-400 font-pixel">See player positions and world terrain in real time.</p>
+                <p className="text-xs text-neutral-400 font-pixel">
+                  Proxied over HTTPS from local port {mapStatus.mapPort} (no extra open ports required).
+                </p>
               </div>
-              <a
-                href={mapUrl}
-                target="_blank"
-                rel="noreferrer"
-                className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-pixel font-semibold rounded-xl flex items-center gap-2 transition-colors shadow-lg"
-              >
-                Open in Full Window <ExternalLink className="w-3.5 h-3.5" />
-              </a>
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => void loadMapStatus()}
+                  className="px-3.5 py-2 bg-neutral-800 hover:bg-neutral-700 text-neutral-200 text-xs font-pixel rounded-xl flex items-center gap-1.5"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" /> Check
+                </button>
+                {mapStatus.available && (
+                  <a
+                    href={mapProxyUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-pixel font-semibold rounded-xl flex items-center gap-2 transition-colors shadow-lg"
+                  >
+                    Open in Full Window <ExternalLink className="w-3.5 h-3.5" />
+                  </a>
+                )}
+              </div>
             </div>
 
-            <div className="w-full h-[600px] rounded-2xl border border-neutral-800 overflow-hidden bg-neutral-950 relative">
-              <iframe
-                src={mapUrl}
-                className="w-full h-full border-none"
-                title="Dynmap Live Map"
-              />
-            </div>
+            {mapStatus.checking ? (
+              <div className="w-full h-[360px] rounded-2xl border border-neutral-800 bg-neutral-950/80 flex items-center justify-center text-neutral-400 font-pixel text-sm">
+                Checking Live Map service on port {mapStatus.mapPort}...
+              </div>
+            ) : mapStatus.available ? (
+              <div className="w-full h-[600px] rounded-2xl border border-neutral-800 overflow-hidden bg-neutral-950 relative">
+                <iframe
+                  src={mapProxyUrl}
+                  className="w-full h-full border-none"
+                  title="Dynmap Live Map"
+                />
+              </div>
+            ) : (
+              <div className="w-full py-16 px-8 rounded-2xl border border-amber-500/20 bg-neutral-950/80 text-center space-y-3">
+                <AlertTriangle className="w-10 h-10 text-amber-400 mx-auto" />
+                <h4 className="text-lg font-pixel text-amber-300">LIVE MAP SERVICE NOT DETECTED ON PORT {mapStatus.mapPort}</h4>
+                <p className="text-xs text-neutral-400 max-w-xl mx-auto leading-relaxed">
+                  To view the live map, install a web map plugin/mod such as <strong className="text-neutral-200">BlueMap</strong> or{" "}
+                  <strong className="text-neutral-200">Dynmap</strong> in the <span className="text-indigo-300">Mods &amp; Files</span> tab
+                  (configured to listen on port <code className="font-mono text-indigo-300">8123</code> inside Docker), ensure the container maps port{" "}
+                  <code className="font-mono text-indigo-300">{mapStatus.mapPort}:8123</code>, and restart the server.
+                </p>
+              </div>
+            )}
           </div>
         )}
 
@@ -455,11 +603,11 @@ export default function ServerSettings({ params }: { params: Promise<{ id: strin
             <div className="flex justify-between items-center">
               <div>
                 <h3 className="text-lg font-bold font-pixel text-white">WORLD & SERVER BACKUPS</h3>
-                <p className="text-xs text-neutral-400 font-pixel">Create compressed .zip archives of your server data.</p>
+                <p className="text-xs text-neutral-400 font-pixel">Create, restore, or delete compressed .zip archives of your server data.</p>
               </div>
               <button
                 onClick={handleCreateBackup}
-                disabled={creatingBackup}
+                disabled={creatingBackup || restoringBackup !== null}
                 className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-pixel transition-colors disabled:opacity-50"
               >
                 {creatingBackup ? "Compressing..." : "Create Backup (.zip)"}
@@ -470,14 +618,32 @@ export default function ServerSettings({ params }: { params: Promise<{ id: strin
                 <div className="p-12 text-center text-neutral-500 font-pixel">No backups found.</div>
               ) : (
                 backups.map((b) => (
-                  <div key={b.name} className="p-4 bg-neutral-950/80 border border-neutral-800 rounded-2xl flex justify-between items-center">
+                  <div key={b.name} className="p-4 bg-neutral-950/80 border border-neutral-800 rounded-2xl flex justify-between items-center gap-4">
                     <div>
                       <h4 className="font-mono text-xs font-semibold">{b.name}</h4>
-                      <p className="text-xs text-neutral-500 font-mono">{(b.size / (1024 * 1024)).toFixed(2)} MB • {new Date(b.createdAt).toLocaleString()}</p>
+                      <p className="text-xs text-neutral-500 font-mono">
+                        {(b.size / (1024 * 1024)).toFixed(2)} MB • {new Date(b.createdAt).toLocaleString()}
+                      </p>
                     </div>
-                    <button onClick={() => handleDeleteBackup(b.name)} className="p-2 text-red-400 hover:bg-red-500/10 rounded-xl">
-                      <Trash2 className="w-4 h-4" />
-                    </button>
+                    <div className="flex items-center gap-2">
+                      <button
+                        onClick={() => handleRestoreBackup(b.name)}
+                        disabled={restoringBackup !== null || creatingBackup}
+                        className="px-3 py-1.5 bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 rounded-xl text-xs font-pixel flex items-center gap-1.5 disabled:opacity-50"
+                        title="Restore this backup"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        {restoringBackup === b.name ? "Restoring..." : "Restore"}
+                      </button>
+                      <button
+                        onClick={() => handleDeleteBackup(b.name)}
+                        disabled={restoringBackup !== null}
+                        className="p-2 text-red-400 hover:bg-red-500/10 rounded-xl disabled:opacity-50"
+                        title="Delete backup"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
                   </div>
                 ))
               )}
@@ -491,7 +657,7 @@ export default function ServerSettings({ params }: { params: Promise<{ id: strin
             <div className="flex justify-between items-center border-b border-neutral-800/80 pb-4">
               <div>
                 <h3 className="text-lg font-bold font-pixel text-white">SERVER.PROPERTIES EDITOR</h3>
-                <p className="text-xs text-neutral-400 font-pixel">Modify Minecraft server settings.</p>
+                <p className="text-xs text-neutral-400 font-pixel">Modify Minecraft server settings. Difficulty updates live via RCON when online.</p>
               </div>
               <button type="submit" disabled={savingConfig} className="px-5 py-2 bg-emerald-600 hover:bg-emerald-500 text-white font-pixel rounded-xl text-xs transition-colors">
                 {savingConfig ? "Saving..." : "Save Properties"}
@@ -499,18 +665,76 @@ export default function ServerSettings({ params }: { params: Promise<{ id: strin
             </div>
             {configMessage && <div className="p-3 bg-indigo-500/10 text-indigo-400 border border-indigo-500/20 rounded-xl text-xs font-pixel">{configMessage}</div>}
 
-            <div className="grid grid-cols-2 gap-4">
-              {["gamemode", "difficulty", "max-players", "pvp", "allow-flight", "online-mode", "motd"].map((key) => (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {/* Difficulty dropdown (4 required options) */}
+              <div className="space-y-1">
+                <label className="text-xs font-pixel text-neutral-400 uppercase">DIFFICULTY</label>
+                <select
+                  value={properties["difficulty"] || "normal"}
+                  onChange={(e) => setProperties({ ...properties, difficulty: e.target.value })}
+                  className="w-full bg-neutral-950 border border-neutral-800 rounded-xl px-4 py-2.5 text-xs text-white focus:outline-none focus:border-indigo-500 font-mono"
+                >
+                  <option value="peaceful">Pacífico (peaceful)</option>
+                  <option value="easy">Fácil (easy)</option>
+                  <option value="normal">Normal (normal)</option>
+                  <option value="hard">Difícil (hard)</option>
+                </select>
+              </div>
+
+              {/* Gamemode dropdown */}
+              <div className="space-y-1">
+                <label className="text-xs font-pixel text-neutral-400 uppercase">GAMEMODE</label>
+                <select
+                  value={properties["gamemode"] || "survival"}
+                  onChange={(e) => setProperties({ ...properties, gamemode: e.target.value })}
+                  className="w-full bg-neutral-950 border border-neutral-800 rounded-xl px-4 py-2.5 text-xs text-white focus:outline-none focus:border-indigo-500 font-mono"
+                >
+                  <option value="survival">Survival</option>
+                  <option value="creative">Creative</option>
+                  <option value="adventure">Adventure</option>
+                  <option value="spectator">Spectator</option>
+                </select>
+              </div>
+
+              {/* Boolean dropdowns */}
+              {(["pvp", "allow-flight", "online-mode", "white-list", "hardcore"] as const).map((key) => (
+                <div key={key} className="space-y-1">
+                  <label className="text-xs font-pixel text-neutral-400 uppercase">{key}</label>
+                  <select
+                    value={properties[key] || PROPERTY_DEFAULTS[key]}
+                    onChange={(e) => setProperties({ ...properties, [key]: e.target.value })}
+                    className="w-full bg-neutral-950 border border-neutral-800 rounded-xl px-4 py-2.5 text-xs text-white focus:outline-none focus:border-indigo-500 font-mono"
+                  >
+                    <option value="true">true</option>
+                    <option value="false">false</option>
+                  </select>
+                </div>
+              ))}
+
+              {/* Numeric inputs */}
+              {(["max-players", "view-distance", "simulation-distance"] as const).map((key) => (
                 <div key={key} className="space-y-1">
                   <label className="text-xs font-pixel text-neutral-400 uppercase">{key}</label>
                   <input
-                    type="text"
-                    value={properties[key] || ""}
+                    type="number"
+                    min={1}
+                    value={properties[key] || PROPERTY_DEFAULTS[key]}
                     onChange={(e) => setProperties({ ...properties, [key]: e.target.value })}
                     className="w-full bg-neutral-950 border border-neutral-800 rounded-xl px-4 py-2.5 text-xs text-white focus:outline-none focus:border-indigo-500 font-mono"
                   />
                 </div>
               ))}
+
+              {/* MOTD */}
+              <div className="space-y-1 md:col-span-2">
+                <label className="text-xs font-pixel text-neutral-400 uppercase">MOTD</label>
+                <input
+                  type="text"
+                  value={properties["motd"] || ""}
+                  onChange={(e) => setProperties({ ...properties, motd: e.target.value })}
+                  className="w-full bg-neutral-950 border border-neutral-800 rounded-xl px-4 py-2.5 text-xs text-white focus:outline-none focus:border-indigo-500 font-mono"
+                />
+              </div>
             </div>
           </form>
         )}
@@ -523,7 +747,9 @@ export default function ServerSettings({ params }: { params: Promise<{ id: strin
                 <h3 className="text-lg font-bold font-pixel text-white">CONNECTED PLAYERS</h3>
                 <p className="text-xs text-neutral-400 font-pixel">{playerData.online} / {playerData.max} players online</p>
               </div>
-              <button onClick={loadPlayers} className="px-4 py-2 bg-neutral-800 hover:bg-neutral-700 text-xs font-pixel rounded-xl">Refresh</button>
+              <button onClick={() => void loadPlayers()} className="px-4 py-2 bg-neutral-800 hover:bg-neutral-700 text-xs font-pixel rounded-xl flex items-center gap-1.5">
+                <RefreshCw className="w-3.5 h-3.5" /> Refresh
+              </button>
             </div>
 
             <div className="space-y-3">
@@ -534,13 +760,19 @@ export default function ServerSettings({ params }: { params: Promise<{ id: strin
                   const playerName = typeof p === "string" ? p : p.name || "";
                   return (
                     <div key={playerName} className="p-4 bg-neutral-950/80 border border-neutral-800 rounded-2xl flex items-center justify-between">
-                      <span className="font-semibold text-xs text-neutral-200">{playerName}</span>
+                      <span className="font-semibold text-sm text-neutral-100 font-mono">{playerName}</span>
                       <div className="flex gap-2 font-pixel">
-                        <button onClick={() => handlePlayerAction("op", playerName)} className="px-3 py-1 bg-amber-500/20 text-amber-400 rounded-lg text-xs flex items-center gap-1">
+                        <button onClick={() => handlePlayerAction("op", playerName)} className="px-3 py-1 bg-amber-500/20 hover:bg-amber-500/30 text-amber-400 rounded-lg text-xs flex items-center gap-1">
                           <Shield className="w-3 h-3" /> OP
                         </button>
-                        <button onClick={() => handlePlayerAction("kick", playerName)} className="px-3 py-1 bg-red-500/20 text-red-400 rounded-lg text-xs flex items-center gap-1">
+                        <button onClick={() => handlePlayerAction("deop", playerName)} className="px-3 py-1 bg-neutral-700/60 hover:bg-neutral-700 text-neutral-300 rounded-lg text-xs flex items-center gap-1">
+                          <ShieldOff className="w-3 h-3" /> Deop
+                        </button>
+                        <button onClick={() => handlePlayerAction("kick", playerName)} className="px-3 py-1 bg-orange-500/20 hover:bg-orange-500/30 text-orange-400 rounded-lg text-xs flex items-center gap-1">
                           <UserMinus className="w-3 h-3" /> Kick
+                        </button>
+                        <button onClick={() => handlePlayerAction("ban", playerName)} className="px-3 py-1 bg-red-500/20 hover:bg-red-500/30 text-red-400 rounded-lg text-xs flex items-center gap-1">
+                          <Ban className="w-3 h-3" /> Ban
                         </button>
                       </div>
                     </div>

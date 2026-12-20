@@ -1,4 +1,5 @@
 const { execFile } = require('child_process');
+const db = require('./database');
 
 function startMetricsBroadcaster(io, intervalMs = 3000) {
   let isCollecting = false;
@@ -6,6 +7,13 @@ function startMetricsBroadcaster(io, intervalMs = 3000) {
   setInterval(() => {
     if (isCollecting) return;
     if (!io.engine || io.engine.clientsCount === 0) return;
+
+    const servers = db.getServers();
+    const containerToId = new Map();
+    for (const s of servers) {
+      const name = s.containerName || `mc-server-${s.id}`;
+      containerToId.set(name, String(s.id));
+    }
 
     isCollecting = true;
     execFile(
@@ -23,9 +31,9 @@ function startMetricsBroadcaster(io, intervalMs = 3000) {
           const parts = line.split('|');
           if (parts.length >= 4) {
             const containerName = parts[0].trim();
-            if (containerName.startsWith('mc-server-')) {
-              const id = containerName.replace('mc-server-', '');
-              statsMap[id] = {
+            const serverId = containerToId.get(containerName);
+            if (serverId) {
+              statsMap[serverId] = {
                 cpu: parts[1].trim(),
                 memUsage: parts[2].trim(),
                 memPerc: parts[3].trim()

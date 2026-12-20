@@ -22,6 +22,7 @@ db.exec(`
     path TEXT NOT NULL,
     port INTEGER NOT NULL,
     mapPort INTEGER DEFAULT 8123,
+    containerName TEXT,
     status TEXT DEFAULT 'offline',
     createdAt DATETIME DEFAULT CURRENT_TIMESTAMP
   );
@@ -33,6 +34,7 @@ try {
   if (!columns.includes('engine')) db.exec('ALTER TABLE servers ADD COLUMN engine TEXT');
   if (!columns.includes('modpackUrl')) db.exec('ALTER TABLE servers ADD COLUMN modpackUrl TEXT');
   if (!columns.includes('mapPort')) db.exec('ALTER TABLE servers ADD COLUMN mapPort INTEGER DEFAULT 8123');
+  if (!columns.includes('containerName')) db.exec('ALTER TABLE servers ADD COLUMN containerName TEXT');
 } catch (e) {
   console.error('Migration error:', e.message);
 }
@@ -53,12 +55,13 @@ module.exports = {
   getNextAvailableMapPort,
   addServer: (server) => {
     const stmt = db.prepare(
-      'INSERT INTO servers (name, type, engine, modpackUrl, version, path, port, mapPort) VALUES (@name, @type, @engine, @modpackUrl, @version, @path, @port, @mapPort)'
+      'INSERT INTO servers (name, type, engine, modpackUrl, version, path, port, mapPort, containerName) VALUES (@name, @type, @engine, @modpackUrl, @version, @path, @port, @mapPort, @containerName)'
     );
     const payload = {
       engine: null,
       modpackUrl: null,
       mapPort: getNextAvailableMapPort(8123),
+      containerName: null,
       ...server
     };
     return stmt.run(payload).lastInsertRowid;

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useRef, use, useSyncExternalStore } from "react";
+import { useEffect, useState, useRef, use } from "react";
 import { ArrowLeft, Terminal as TerminalIcon, Play, Square, Map, Settings } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -25,11 +25,6 @@ export default function ServerConsole({ params }: { params: Promise<{ id: string
   const [logs, setLogs] = useState<string[]>([]);
   const [command, setCommand] = useState("");
   const [errorMsg, setErrorMsg] = useState("");
-  const mapHost = useSyncExternalStore(
-    () => () => {},
-    () => window.location.hostname || "localhost",
-    () => "localhost"
-  );
   const logsEndRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -142,7 +137,7 @@ export default function ServerConsole({ params }: { params: Promise<{ id: string
           <div className="flex items-center gap-2">
             {server.type === 'java' && (
               <a
-                href={`http://${mapHost}:${server.mapPort || 8123}`}
+                href={`/api/servers/${server.id}/map/`}
                 target="_blank"
                 rel="noreferrer"
                 className="flex items-center gap-2 px-3.5 py-2 rounded-xl bg-indigo-500/10 text-indigo-400 hover:bg-indigo-500/20 transition-colors border border-indigo-500/20 text-xs font-pixel"

@@ -13,6 +13,13 @@ function assertValidServerId(id) {
   return num;
 }
 
+function getContainerName(serverData) {
+  if (serverData && typeof serverData.containerName === 'string' && /^[a-zA-Z0-9_.-]+$/.test(serverData.containerName)) {
+    return serverData.containerName;
+  }
+  return `mc-server-${serverData.id}`;
+}
+
 class ServerManager extends EventEmitter {
   constructor() {
     super();
@@ -70,7 +77,7 @@ class ServerManager extends EventEmitter {
   async reconcileStatuses() {
     const servers = db.getServers();
     for (const s of servers) {
-      const containerName = `mc-server-${s.id}`;
+      const containerName = getContainerName(s);
       const state = await this.inspectRunning(containerName);
       if (state.running) {
         db.updateServerStatus(s.id, 'online');
@@ -83,7 +90,9 @@ class ServerManager extends EventEmitter {
 
   async getRecentLogs(id, tail = 200) {
     const serverId = assertValidServerId(id);
-    const containerName = `mc-server-${serverId}`;
+    const serverData = db.getServer(serverId);
+    if (!serverData) return '';
+    const containerName = getContainerName(serverData);
     const state = await this.inspectRunning(containerName);
     if (!state.exists) return '';
 
@@ -124,7 +133,7 @@ class ServerManager extends EventEmitter {
       }
     }
 
-    const containerName = `mc-server-${serverId}`;
+    const containerName = getContainerName(serverData);
     this.startingIds.add(serverId);
 
     try {
@@ -185,7 +194,9 @@ class ServerManager extends EventEmitter {
 
   async stop(id) {
     const serverId = assertValidServerId(id);
-    const containerName = `mc-server-${serverId}`;
+    const serverData = db.getServer(serverId);
+    if (!serverData) return false;
+    const containerName = getContainerName(serverData);
     try {
       await execFileAsync('docker', ['stop', containerName]);
       if (!this.logProcesses.has(serverId)) {
@@ -206,7 +217,9 @@ class ServerManager extends EventEmitter {
 
   async kill(id) {
     const serverId = assertValidServerId(id);
-    const containerName = `mc-server-${serverId}`;
+    const serverData = db.getServer(serverId);
+    if (!serverData) return false;
+    const containerName = getContainerName(serverData);
     try {
       await execFileAsync('docker', ['kill', containerName]);
       if (!this.logProcesses.has(serverId)) {
@@ -222,7 +235,8 @@ class ServerManager extends EventEmitter {
 
   async removeContainer(id) {
     const serverId = assertValidServerId(id);
-    const containerName = `mc-server-${serverId}`;
+    const serverData = db.getServer(serverId);
+    const containerName = serverData ? getContainerName(serverData) : `mc-server-${serverId}`;
     const logProc = this.logProcesses.get(serverId);
     if (logProc) {
       logProc.kill();
@@ -246,14 +260,15 @@ class ServerManager extends EventEmitter {
     const serverData = db.getServer(serverId);
     if (!serverData) throw new Error('Server not found');
 
-    const containerName = `mc-server-${serverId}`;
+    const containerName = getContainerName(serverData);
     try {
       if (serverData.type === 'java') {
-        await execFileAsync('docker', ['exec', containerName, 'rcon-cli', trimmed]);
+        const { stdout } = await execFileAsync('docker', ['exec', containerName, 'rcon-cli', trimmed]);
+        return stdout.trim();
       } else {
-        await execFileAsync('docker', ['exec', containerName, 'mc-send-to-console', trimmed]);
+        const { stdout } = await execFileAsync('docker', ['exec', containerName, 'mc-send-to-console', trimmed]);
+        return stdout.trim();
       }
-      return true;
     } catch (e) {
       console.error('Failed to send command:', e.message);
       throw new Error('Failed to send command to container');

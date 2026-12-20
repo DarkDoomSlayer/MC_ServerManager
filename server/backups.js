@@ -1,7 +1,12 @@
 const fs = require('fs');
 const path = require('path');
-const archiver = require('archiver');
+const { execFile } = require('child_process');
+const { promisify } = require('util');
+const { ZipArchive } = require('archiver');
 const db = require('./database');
+const serverManager = require('./ServerManager');
+
+const execFileAsync = promisify(execFile);
 
 function getBackupsDir(serverPath) {
   const backupDir = path.join(serverPath, 'backups');
@@ -9,6 +14,18 @@ function getBackupsDir(serverPath) {
     fs.mkdirSync(backupDir, { recursive: true });
   }
   return backupDir;
+}
+
+function resolveBackupFile(serverPath, fileName) {
+  if (typeof fileName !== 'string' || !fileName.endsWith('.zip') || path.basename(fileName) !== fileName) {
+    throw new Error('Invalid backup filename');
+  }
+  const backupDir = path.resolve(getBackupsDir(serverPath));
+  const filePath = path.resolve(backupDir, fileName);
+  if (!filePath.startsWith(backupDir + path.sep)) {
+    throw new Error('Invalid backup path');
+  }
+  return filePath;
 }
 
 function createBackup(serverId) {
@@ -22,7 +39,7 @@ function createBackup(serverId) {
     const filePath = path.join(backupDir, fileName);
 
     const output = fs.createWriteStream(filePath);
-    const archive = archiver('zip', { zlib: { level: 9 } });
+    const archive = new ZipArchive({ zlib: { level: 6 } });
 
     output.on('close', () => {
       resolve({ fileName, size: archive.pointer() });
@@ -38,10 +55,10 @@ function createBackup(serverId) {
 
     archive.pipe(output);
 
-    // Append files from server folder, excluding backups folder itself
     archive.glob('**/*', {
       cwd: server.path,
-      ignore: ['backups/**', 'backups']
+      ignore: ['backups/**', 'backups'],
+      dot: false
     });
 
     archive.finalize();
@@ -71,24 +88,47 @@ function listBackups(serverId) {
 function deleteBackup(serverId, fileName) {
   const server = db.getServer(serverId);
   if (!server) throw new Error('Server not found');
-  if (typeof fileName !== 'string' || !fileName.endsWith('.zip') || path.basename(fileName) !== fileName) {
-    throw new Error('Invalid backup filename');
-  }
 
-  const backupDir = path.resolve(getBackupsDir(server.path));
-  const filePath = path.resolve(backupDir, fileName);
-
-  if (!filePath.startsWith(backupDir + path.sep)) {
-    throw new Error('Invalid backup path');
-  }
-
+  const filePath = resolveBackupFile(server.path, fileName);
   if (fs.existsSync(filePath)) {
     fs.unlinkSync(filePath);
   }
 }
 
+async function restoreBackup(serverId, fileName) {
+  const server = db.getServer(serverId);
+  if (!server) throw new Error('Server not found');
+
+  const filePath = resolveBackupFile(server.path, fileName);
+  if (!fs.existsSync(filePath)) {
+    throw new Error('Backup file not found');
+  }
+
+  const wasRunning = server.status === 'online' || server.status === 'starting';
+  if (wasRunning) {
+    await serverManager.stop(serverId);
+  }
+
+  // Clear existing server files except the backups directory
+  const entries = fs.readdirSync(server.path, { withFileTypes: true });
+  for (const entry of entries) {
+    if (entry.name === 'backups') continue;
+    fs.rmSync(path.join(server.path, entry.name), { recursive: true, force: true });
+  }
+
+  // Extract backup archive back into server directory
+  await execFileAsync('unzip', ['-o', '-q', filePath, '-d', server.path]);
+
+  if (wasRunning) {
+    await serverManager.start(serverId);
+  }
+
+  return { restored: fileName, restarted: wasRunning };
+}
+
 module.exports = {
   createBackup,
   listBackups,
-  deleteBackup
+  deleteBackup,
+  restoreBackup
 };

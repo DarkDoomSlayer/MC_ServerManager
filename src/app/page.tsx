@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useState } from "react";
 import { Play, Square, Terminal as TerminalIcon, Plus, Settings, LogOut, Cpu, HardDrive, Key, ShieldAlert, X, Map, Trash2 } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -30,11 +30,6 @@ export default function Home() {
   const [metricsMap, setMetricsMap] = useState<Record<string, MetricItem>>({});
   const [isDefaultPassword, setIsDefaultPassword] = useState(false);
   const [actionError, setActionError] = useState("");
-  const mapHost = useSyncExternalStore(
-    () => () => {},
-    () => window.location.hostname || "localhost",
-    () => "localhost"
-  );
 
   // Modal State
   const [showPasswordModal, setShowPasswordModal] = useState(false);
@@ -290,9 +285,9 @@ export default function Home() {
                         <Square className="w-4 h-4" />
                       </button>
                       {server.type === 'java' && (
-                        <a href={`http://${mapHost}:${server.mapPort || 8123}`} target="_blank" rel="noreferrer" className="p-2.5 rounded-xl bg-neutral-800/60 hover:bg-indigo-500/20 hover:text-indigo-400 transition-colors border border-neutral-700/50" title="Live Map">
+                        <Link href={`/server/${server.id}/settings`} className="p-2.5 rounded-xl bg-neutral-800/60 hover:bg-indigo-500/20 hover:text-indigo-400 transition-colors border border-neutral-700/50" title="Live Map">
                           <Map className="w-4 h-4" />
-                        </a>
+                        </Link>
                       )}
                       <Link href={`/server/${server.id}`} className="p-2.5 rounded-xl bg-neutral-800/60 hover:bg-indigo-500/20 hover:text-indigo-400 transition-colors border border-neutral-700/50 ml-auto flex items-center gap-2">
                         <TerminalIcon className="w-4 h-4" />
